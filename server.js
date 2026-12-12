@@ -7,13 +7,130 @@ require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
+const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
+// 環境変数から正の整数を読む（未設定・不正な値なら既定値）
+function envInt(name, fallback) {
+  const n = parseInt(process.env[name], 10);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+}
+
+// 悪用対策の設定（すべて環境変数で調整可能）
+const RATE_LIMIT_SHORT_WINDOW_MIN = envInt('RATE_LIMIT_SHORT_WINDOW_MIN', 10); // 短時間の枠（分）
+const RATE_LIMIT_SHORT_MAX = envInt('RATE_LIMIT_SHORT_MAX', 20);               // 短時間の枠での上限回数
+const RATE_LIMIT_DAILY_MAX = envInt('RATE_LIMIT_DAILY_MAX', 100);              // 1日（24時間）の上限回数
+const MAX_MESSAGES = envInt('MAX_MESSAGES', 20);                               // 1リクエストの会話件数の上限
+const MAX_MESSAGE_CHARS = envInt('MAX_MESSAGE_CHARS', 1000);                   // 患者様の入力1件の文字数上限
+// AIの回答は1000文字を超えることがあり、会話履歴として送り返されるため、assistant 側だけ上限を分ける
+const MAX_ASSISTANT_CHARS = envInt('MAX_ASSISTANT_CHARS', 4000);
+
+// 呼び出しを許可するオリジン（カンマ区切り）。同一オリジンと Origin ヘッダなしは常に許可
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ||
+  'https://ladies-clinic-harajuku.com,https://www.ladies-clinic-harajuku.com')
+  .split(',')
+  .map(function(o) { return o.trim().replace(/\/+$/, ''); })
+  .filter(Boolean);
+// Render が自動で設定する自サービスのURL（例: https://xxxx.onrender.com）も許可しておく
+if (process.env.RENDER_EXTERNAL_URL) {
+  ALLOWED_ORIGINS.push(process.env.RENDER_EXTERNAL_URL.replace(/\/+$/, ''));
+}
+
+// Render のプロキシ越しでも接続元IPを正しく見る（TRUST_PROXY で信頼するプロキシの段数を調整可能）
+app.set('trust proxy', envInt('TRUST_PROXY', 1));
+
+// 接続元IP。Render は Cloudflare 経由のため、Cloudflare が付ける CF-Connecting-IP があればそれを優先する
+function clientIp(req) {
+  const cf = req.headers['cf-connecting-ip'];
+  return (typeof cf === 'string' && cf.trim()) || req.ip || 'unknown';
+}
+
+// 起動後最初のチャット呼び出しで、IP判定の材料を一度だけログに出す（IPそのものは出さない）
+let ipCheckLogged = false;
+function logIpCheckOnce(req, res, next) {
+  if (!ipCheckLogged) {
+    ipCheckLogged = true;
+    const xff = req.headers['x-forwarded-for'];
+    console.log('IP判定の確認: CF-Connecting-IP=' + (req.headers['cf-connecting-ip'] ? 'あり' : 'なし') +
+      ' / X-Forwarded-For の段数=' + (xff ? String(xff).split(',').length : 0) +
+      ' / trust proxy=' + app.get('trust proxy'));
+  }
+  next();
+}
+
+// 上限超過時に患者様へ表示する案内（message に入れるとチャット画面にそのまま表示される）
+const RATE_LIMIT_MESSAGE = '申し訳ございません。ただいまチャットのご利用回数が上限に達しました。\n\n' +
+  'お手数ですが、しばらく時間をおいてから再度お試しいただくか、お電話（03-6433-5519）またはLINEにてお問い合わせください。';
+
+function createChatLimiter(windowMs, limit) {
+  return rateLimit({
+    windowMs: windowMs,
+    limit: limit,
+    standardHeaders: true,
+    legacyHeaders: false,
+    keyGenerator: function(req) { return ipKeyGenerator(clientIp(req)); },
+    handler: function(req, res) {
+      console.warn('回数制限: ' + clientIp(req) + '（' + (windowMs / 60000) + '分で' + limit + '回の上限超過）');
+      res.status(429).json({ error: '利用回数の上限に達しました', message: RATE_LIMIT_MESSAGE });
+    }
+  });
+}
+const shortLimiter = createChatLimiter(RATE_LIMIT_SHORT_WINDOW_MIN * 60 * 1000, RATE_LIMIT_SHORT_MAX);
+const dailyLimiter = createChatLimiter(24 * 60 * 60 * 1000, RATE_LIMIT_DAILY_MAX);
+
+// オリジンの判定：Origin ヘッダなし（curl・ヘルスチェック等）、同一オリジン、許可リストのいずれかなら通す
+function isAllowedOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  if (ALLOWED_ORIGINS.includes(origin)) return true;
+  try {
+    return new URL(origin).host === req.headers.host;
+  } catch (e) {
+    return false;
+  }
+}
+
+// 許可外のオリジンからのチャット呼び出しを拒否
+function requireAllowedOrigin(req, res, next) {
+  if (isAllowedOrigin(req)) return next();
+  console.warn('許可外オリジンからの呼び出し: ' + req.headers.origin);
+  res.status(403).json({ error: 'このオリジンからの呼び出しは許可されていません' });
+}
+
+// messages の検証。問題があればエラー文を返し、問題なければ null
+function validateMessages(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return 'messages が必要です';
+  }
+  if (messages.length > MAX_MESSAGES) {
+    return 'messages は最大' + MAX_MESSAGES + '件までです';
+  }
+  for (const m of messages) {
+    if (!m || typeof m !== 'object' || (m.role !== 'user' && m.role !== 'assistant')) {
+      return 'role は user または assistant のみ指定できます';
+    }
+    if (typeof m.content !== 'string' || !m.content.trim()) {
+      return 'content は空でない文字列で指定してください';
+    }
+    const maxChars = m.role === 'user' ? MAX_MESSAGE_CHARS : MAX_ASSISTANT_CHARS;
+    if (m.content.length > maxChars) {
+      return 'メッセージは1件' + maxChars + '文字までです';
+    }
+  }
+  if (messages[messages.length - 1].role !== 'user') {
+    return '最後のメッセージは user である必要があります';
+  }
+  return null;
+}
+
 // ミドルウェア
-app.use(cors());
-app.use(express.json());
+app.use(cors(function(req, callback) {
+  // 許可したオリジンにだけ CORS ヘッダを返す
+  callback(null, { origin: Boolean(req.headers.origin) && isAllowedOrigin(req) });
+}));
+app.use(express.json({ limit: '50kb' }));
 app.use(express.static('public'));
 
 // システムプロンプト（クリニックの情報）
@@ -461,15 +578,17 @@ async function logConversation(question, answer) {
 }
 
 // チャットエンドポイント
-app.post('/api/chat', async (req, res) => {
+app.post('/api/chat', requireAllowedOrigin, logIpCheckOnce, shortLimiter, dailyLimiter, async (req, res) => {
   try {
-    const { messages } = req.body;
+    const messages = req.body && req.body.messages;
 
-    if (!messages || !Array.isArray(messages)) {
-      return res.status(400).json({ error: 'messages が必要です' });
+    const validationError = validateMessages(messages);
+    if (validationError) {
+      return res.status(400).json({ error: validationError });
     }
 
-    // Claude API へリクエスト
+    // Claude API へリクエスト（role と content 以外の項目は送らない）
+    const apiMessages = messages.map(function(m) { return { role: m.role, content: m.content }; });
     const response = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
@@ -483,7 +602,7 @@ app.post('/api/chat', async (req, res) => {
         thinking: { type: 'adaptive' },
         output_config: { effort: 'low' },
         system: buildSystemPrompt(),
-        messages: messages
+        messages: apiMessages
       })
     });
 
@@ -524,6 +643,17 @@ app.post('/api/chat', async (req, res) => {
 // ヘルスチェック
 app.get('/api/health', function(req, res) {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
+});
+
+// リクエスト本文の異常（サイズ超過・JSONの形式不正）は JSON でエラーを返す
+app.use(function(err, req, res, next) {
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'リクエストが大きすぎます' });
+  }
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'リクエストの形式が正しくありません' });
+  }
+  next(err);
 });
 
 // サーバー起動

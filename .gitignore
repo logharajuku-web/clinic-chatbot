@@ -1,0 +1,14 @@
+# 秘密情報（APIキーなど）— 絶対にコミットしない
+.env
+.env.*
+!.env.example
+
+# 依存パッケージ
+node_modules/
+
+# ログ・OS・エディタの生成物
+npm-debug.log*
+*.log
+.DS_Store
+.vscode/
+.idea/

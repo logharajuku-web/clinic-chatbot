@@ -372,6 +372,7 @@
       id="chatInput" 
       placeholder="ご質問をどうぞ..."
       autocomplete="off"
+      maxlength="1000"
     >
     <button class="send-button" id="sendButton">
       <svg viewBox="0 0 24 24">
@@ -510,6 +511,15 @@
 
       showTyping();
 
+      // サーバー側の上限（最大20件・assistantは1件4000文字まで）に合わせ、直近の会話だけを送る
+      let recentMessages = conversationHistory.slice(-20);
+      while (recentMessages.length && recentMessages[0].role !== 'user') {
+        recentMessages = recentMessages.slice(1);
+      }
+      recentMessages = recentMessages.map(function(m) {
+        return m.role === 'assistant' ? { role: m.role, content: m.content.slice(0, 4000) } : m;
+      });
+
       try {
         const response = await fetch('/api/chat', {
           method: 'POST',
@@ -517,7 +527,7 @@
             'Content-Type': 'application/json'
           },
           body: JSON.stringify({
-            messages: conversationHistory
+            messages: recentMessages
           })
         });
 
