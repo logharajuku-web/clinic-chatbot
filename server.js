@@ -550,13 +550,20 @@ const SYSTEM_PROMPT = `あなたは「Ladies Clinic LOG原宿」（原宿にあ�
 16. 予約外（予約なし）での受診について聞かれたら、必ず「予約外でも受診できますが、予約外の場合はお待たせする時間が長くなりますので、ご了承ください」という主旨の一文を添える
 17. 「スタッフと直接やり取りしたい」「人と話したい」「このチャット（AI）ではなく当院と直接チャットしたい」等、当院スタッフとの直接のやり取りを希望された場合は、上記【当院LINEチャット】の手順（当院公式LINEのリッチメニュー左下の「チャット」をタップ → タイムラインに流れてくるサポートチャットをタップ）を案内する。電話やLINE予約URLへ丸投げせず、この手順を具体的に伝える`;
 
-// 本日の日付（JST）をシステムプロンプトに付加する（臨時休診の案内で「過ぎた日付」を出さないため）
+// システムプロンプトを2つのブロックに分けて返す。
+// 1つ目：クリニックの案内文（毎回同じ内容）。cache_control を付けてプロンプトキャッシュの対象にし、
+//        直前の利用から5分以内の質問では読み込み済みの内容を再利用して入力トークンの費用を下げる。
+// 2つ目：本日の日付（JST）。臨時休診の案内で「過ぎた日付」を出さないために付加する。
+//        日付は毎日変わるため、キャッシュ対象の後ろに置いて案内文のキャッシュを無効にしないようにする。
 function buildSystemPrompt() {
   const today = new Date().toLocaleDateString('ja-JP', {
     timeZone: 'Asia/Tokyo',
     year: 'numeric', month: 'long', day: 'numeric', weekday: 'long'
   });
-  return SYSTEM_PROMPT + '\n\n## 本日の日付\n- 本日は ' + today + ' です（日本時間）。日付に関する案内はこの日付を基準に判断する。';
+  return [
+    { type: 'text', text: SYSTEM_PROMPT, cache_control: { type: 'ephemeral' } },
+    { type: 'text', text: '## 本日の日付\n- 本日は ' + today + ' です（日本時間）。日付に関する案内はこの日付を基準に判断する。' }
+  ];
 }
 
 // APIキーのチェック
@@ -621,7 +628,15 @@ app.post('/api/chat', requireAllowedOrigin, logIpCheckOnce, shortLimiter, dailyL
     }
 
     const data = await response.json();
-    
+
+    // 利用量をログに残す（費用とキャッシュの効き具合の確認用。質問や回答の内容は出さない）
+    if (data.usage) {
+      console.log('利用量: 入力=' + (data.usage.input_tokens || 0) +
+        ' / キャッシュ書き込み=' + (data.usage.cache_creation_input_tokens || 0) +
+        ' / キャッシュ読み出し=' + (data.usage.cache_read_input_tokens || 0) +
+        ' / 出力=' + (data.usage.output_tokens || 0));
+    }
+
     // レスポンスからテキストを抽出
     let assistantMessage = data.content
       .filter(function(block) { return block.type === 'text'; })
